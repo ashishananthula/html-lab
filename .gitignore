@@ -1,0 +1,14 @@
+node_modules/
+.next/
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+sandbox-certs/*
+!sandbox-certs/.gitkeep
+dist/
+coverage/
+
+.DS_Store

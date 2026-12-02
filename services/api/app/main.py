@@ -16,9 +16,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.diagnostics import run_diagnostics
 from app.db import Base, SessionLocal, engine
 from app.models import ForgeUser, Task, UserRepositoryAccess, WorkflowEvent
-from app.schemas import GitHubUserSync, TaskCreate, TaskRead, normalize_github_repository
+from app.schemas import ChangeRequest, GitHubUserSync, TaskCreate, TaskRead, TaskSummary, normalize_github_repository
 from app.worker import process_task
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,7 @@ def _event_payload(task: Task) -> dict:
         "branch", "commit_sha", "file_changes", "llm_usage",
         "repository_error", "checks", "findings", "risk_level",
         "test_plan", "review_result", "security_result", "subtasks",
+        "change_review", "require_pr_approval", "pr_approved",
     )
     return {"task_id": task.id, "status": task.status, "stage": task.current_stage,
             **{key: state[key] for key in keys if key in state}}
@@ -126,6 +128,14 @@ def readiness():
     finally:
         queue.close()
     return {"status": "ready", "database": "ok", "queue": "ok"}
+
+
+@app.get("/diagnostics", dependencies=[Depends(require_api_auth)])
+def diagnostics(user_id: str = Depends(require_user_id), db: Session = Depends(get_db)):
+    rows = db.execute(
+        select(UserRepositoryAccess.repository, UserRepositoryAccess.can_write).where(UserRepositoryAccess.user_id == user_id)
+    ).all()
+    return run_diagnostics([(row[0], bool(row[1])) for row in rows])
 
 
 @app.post("/github/connections/sync", dependencies=[Depends(require_api_auth)])
@@ -184,6 +194,8 @@ def create_task(payload: TaskCreate, user_id: str = Depends(require_user_id), db
             "debug_attempts": 0,
             "require_plan_approval": payload.require_plan_approval,
             "plan_approved": False,
+            "require_pr_approval": payload.require_pr_approval,
+            "pr_approved": False,
             "review_rounds": 0,
         },
     )
@@ -225,6 +237,21 @@ def create_task(payload: TaskCreate, user_id: str = Depends(require_user_id), db
     return task
 
 
+@app.get("/tasks", response_model=list[TaskSummary], dependencies=[Depends(require_api_auth)])
+def list_tasks(limit: int = 30, user_id: str = Depends(require_user_id), db: Session = Depends(get_db)):
+    # Select JSON fields individually: workflow_state can hold a large repository snapshot.
+    rows = db.execute(
+        select(
+            Task.id, Task.repository, Task.description, Task.status, Task.current_stage, Task.created_at,
+            Task.workflow_state["pr_url"].as_string(), Task.workflow_state["checks_passed"].as_boolean(),
+        ).where(Task.owner_id == user_id).order_by(Task.created_at.desc()).limit(max(1, min(limit, 100)))
+    ).all()
+    return [
+        TaskSummary(id=r[0], repository=r[1], description=r[2][:200], status=r[3], current_stage=r[4], created_at=r[5], pr_url=r[6], checks_passed=r[7])
+        for r in rows
+    ]
+
+
 @app.get("/tasks/{task_id}", response_model=TaskRead, dependencies=[Depends(require_api_auth)])
 def get_task(task_id: str, user_id: str = Depends(require_user_id), db: Session = Depends(get_db)):
     task = _owned_task(db, task_id, user_id)
@@ -235,17 +262,19 @@ def get_task(task_id: str, user_id: str = Depends(require_user_id), db: Session 
 def resume_task(task_id: str, user_id: str = Depends(require_user_id), db: Session = Depends(get_db)):
     task = _owned_task(db, task_id, user_id, for_update=True)
     workflow_state = task.workflow_state or {}
-    can_retry_early_failure = (
-        task.status == "failed"
-        and task.current_stage == "failed"
-        and not workflow_state.get("completed_stages")
-    )
-    if task.status != "awaiting_integrations" and not can_retry_early_failure:
-        raise HTTPException(status_code=409, detail="Only paused tasks or tasks that failed before completing a stage can be resumed")
+    completed = workflow_state.get("completed_stages") or []
+    can_retry_early_failure = task.status == "failed" and task.current_stage == "failed" and not completed
+    can_resume_failure = task.status in {"failed", "queue_failed"} and not can_retry_early_failure
+    if task.status != "awaiting_integrations" and not can_retry_early_failure and not can_resume_failure:
+        raise HTTPException(status_code=409, detail="Only paused or failed tasks can be resumed")
 
     task.status = "queued"
     if can_retry_early_failure:
         task.current_stage = "queued"
+    elif can_resume_failure and task.current_stage in {"failed", "queue_failed"}:
+        # Continue after the last stage that completed instead of starting over.
+        last = completed[-1] if completed else "queued"
+        task.current_stage = "security_agent" if last == "draft_pull_request" else last
     task.workflow_state = {
         key: value for key, value in workflow_state.items()
         if key not in {"queue_error", "error", "pause_reason"}
@@ -301,6 +330,45 @@ def approve_plan(task_id: str, user_id: str = Depends(require_user_id), db: Sess
         db.commit()
         raise HTTPException(status_code=503, detail="The worker queue is unavailable") from error
     return task
+
+
+def _requeue(db: Session, task: Task, event_type: str, stage: str, updates: dict, suffix: str) -> Task:
+    task.workflow_state = {**(task.workflow_state or {}), **updates}
+    task.status = "queued"
+    task.current_stage = stage
+    db.add(WorkflowEvent(task_id=task.id, event_type=event_type, stage=stage, status="queued", payload=_event_payload(task)))
+    db.commit()
+    db.refresh(task)
+    try:
+        process_task.apply_async(args=[task.id], task_id=f"{task.id}-{suffix}-{uuid4().hex}")
+    except Exception as error:
+        logger.exception("Could not enqueue task %s", task.id)
+        task.status = "queue_failed"
+        task.workflow_state = {**(task.workflow_state or {}), "queue_error": "The task could not be queued."}
+        db.add(WorkflowEvent(task_id=task.id, event_type="queue_failed", stage=stage, status="queue_failed", payload=_event_payload(task)))
+        db.commit()
+        raise HTTPException(status_code=503, detail="The worker queue is unavailable") from error
+    return task
+
+
+@app.post("/tasks/{task_id}/approve-pr", response_model=TaskRead, status_code=202, dependencies=[Depends(require_api_auth)])
+def approve_pr(task_id: str, user_id: str = Depends(require_user_id), db: Session = Depends(get_db)):
+    task = _owned_task(db, task_id, user_id, for_update=True)
+    if task.status != "awaiting_pr_approval":
+        raise HTTPException(status_code=409, detail="Task is not waiting for pull request approval")
+    return _requeue(db, task, "pr_approved", "pr_approval", {"pr_approved": True}, "pr-approved")
+
+
+@app.post("/tasks/{task_id}/request-changes", response_model=TaskRead, status_code=202, dependencies=[Depends(require_api_auth)])
+def request_changes(task_id: str, payload: ChangeRequest, user_id: str = Depends(require_user_id), db: Session = Depends(get_db)):
+    task = _owned_task(db, task_id, user_id, for_update=True)
+    if task.status != "awaiting_pr_approval":
+        raise HTTPException(status_code=409, detail="Task is not waiting for pull request approval")
+    updates = {
+        "human_feedback": payload.feedback, "pr_approved": False, "debug_attempts": 0, "review_rounds": 0,
+        "checks_passed": None, "change_review": None,
+    }
+    return _requeue(db, task, "changes_requested_by_user", "human_changes", updates, "revise")
 
 
 @app.get("/tasks/{task_id}/events", dependencies=[Depends(require_api_auth)])

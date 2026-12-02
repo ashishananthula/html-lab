@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 
 type Progress = {
@@ -31,7 +31,17 @@ type Progress = {
   checks?: Array<{ name: string; command?: string; exit_code: number; output?: string }>;
   findings?: Array<{ severity: string; path?: string | null; finding: string; recommendation: string }>;
   risk_level?: string;
+  change_review?: {
+    summary: string;
+    risks: string[];
+    files: Array<{ path: string; operation: string; added: number; removed: number; diff: string; truncated: boolean; notes: string[] }>;
+  } | null;
 };
+
+type DiagnosticCheck = { id: string; label: string; status: "ok" | "warn" | "fail"; message: string; action?: string };
+type Diagnostics = { status: "ok" | "warn" | "fail"; checks: DiagnosticCheck[] };
+
+type TaskSummary = { id: string; repository: string; description: string; status: string; current_stage: string; created_at: string; pr_url?: string | null; checks_passed?: boolean | null };
 
 type ConnectedRepository = { repository: string; can_write: boolean };
 
@@ -41,6 +51,8 @@ export default function Home() {
   const [repository, setRepository] = useState("");
   const [description, setDescription] = useState("");
   const [requireApproval, setRequireApproval] = useState(false);
+  const [requirePrApproval, setRequirePrApproval] = useState(true);
+  const [feedback, setFeedback] = useState("");
   const [taskId, setTaskId] = useState("");
   const [progress, setProgress] = useState<Progress | null>(null);
   const [error, setError] = useState("");
@@ -49,6 +61,10 @@ export default function Home() {
   const [githubLogin, setGithubLogin] = useState("");
   const [repositories, setRepositories] = useState<ConnectedRepository[]>([]);
   const [authConfigured, setAuthConfigured] = useState(true);
+  const [history, setHistory] = useState<TaskSummary[]>([]);
+  const [timeline, setTimeline] = useState<Array<{ stage: string; status: string }>>([]);
+  const [diagnostics, setDiagnostics] = useState<Diagnostics | null>(null);
+  const [diagnosing, setDiagnosing] = useState(false);
 
   useEffect(() => {
     fetch("/api/session", { cache: "no-store" })
@@ -71,17 +87,46 @@ export default function Home() {
       .catch(() => setRepositories([]));
   }, [authenticated, githubLogin]);
 
+  const loadHistory = useCallback(() => {
+    fetch("/api/tasks", { cache: "no-store" })
+      .then((response) => response.ok ? response.json() : [])
+      .then((items) => setHistory(Array.isArray(items) ? items : []))
+      .catch(() => setHistory([]));
+  }, []);
+
+  useEffect(() => { if (authenticated) loadHistory(); }, [authenticated, loadHistory, taskId, progress?.status]);
+
   useEffect(() => {
     if (!taskId || !authenticated) return;
+    setTimeline([]);
     const source = new EventSource(`/api/tasks/${encodeURIComponent(taskId)}/events`);
     source.addEventListener("progress", (event) => {
       const next = JSON.parse((event as MessageEvent).data) as Progress;
       setProgress(next);
+      setTimeline((current) => {
+        const item = { stage: (next as { stage?: string }).stage ?? "", status: next.status ?? "" };
+        const last = current[current.length - 1];
+        return last && last.stage === item.stage && last.status === item.status ? current : [...current, item];
+      });
       if (next.status && terminalStatuses.has(next.status)) source.close();
     });
     source.addEventListener("close", () => source.close());
     return () => source.close();
   }, [taskId, authenticated]);
+
+  async function runDiagnostics() {
+    setDiagnosing(true);
+    try {
+      const response = await fetch("/api/diagnostics", { cache: "no-store" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Diagnostics failed");
+      setDiagnostics(data);
+    } catch (cause) {
+      setDiagnostics({ status: "fail", checks: [{ id: "gateway", label: "ForgeFlow API", status: "fail", message: cause instanceof Error ? cause.message : "Could not reach the API", action: "Check that the api container is running and API_AUTH_TOKEN matches in web and api." }] });
+    } finally {
+      setDiagnosing(false);
+    }
+  }
 
   async function signOut() {
     await fetch("/api/session", { method: "DELETE" });
@@ -89,6 +134,7 @@ export default function Home() {
     if (githubLogin) window.localStorage.removeItem(`forgeflow:last-task-id:${githubLogin}`);
     setTaskId("");
     setProgress(null);
+    setHistory([]);
     setError("");
     setGithubLogin("");
     setRepositories([]);
@@ -103,7 +149,7 @@ export default function Home() {
       const response = await fetch("/api/tasks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ repository, description, require_plan_approval: requireApproval }),
+        body: JSON.stringify({ repository, description, require_plan_approval: requireApproval, require_pr_approval: requirePrApproval }),
       });
       const data = await response.json();
       if (!response.ok) {
@@ -120,15 +166,18 @@ export default function Home() {
     }
   }
 
-  async function taskAction(action: "approve-plan" | "resume") {
+  async function taskAction(action: "approve-plan" | "resume" | "approve-pr" | "request-changes") {
     if (!taskId) return;
     setBusy(true);
     setError("");
     try {
-      const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/${action}`, { method: "POST" });
+      const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/${action}`, action === "request-changes"
+        ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ feedback }) }
+        : { method: "POST" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail ?? `Could not ${action}`);
       setProgress((current) => ({ ...current, status: data.status, stage: data.current_stage }));
+      if (action === "request-changes") setFeedback("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : `Could not ${action}`);
     } finally {
@@ -162,13 +211,34 @@ export default function Home() {
           <label htmlFor="description">What should ForgeFlow work on?</label>
           <textarea id="description" value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Describe the change, bug, or feature…" rows={5} required />
           <label className="approval-option"><input type="checkbox" checked={requireApproval} onChange={(event) => setRequireApproval(event.target.checked)} /> Pause after planning for my approval</label>
+          <label className="approval-option"><input type="checkbox" checked={requirePrApproval} onChange={(event) => setRequirePrApproval(event.target.checked)} /> Show me the diff and wait for approval before opening a pull request</label>
           <div className="form-footer"><p>Changes are prepared for human review.</p><button disabled={busy}>{busy ? "WORKING…" : "QUEUE TASK ↗"}</button></div>
         </form>
         {error && <p className="result" role="alert">{error}</p>}
       </section>
+      <section className="workspace">
+        <div className="section-title"><span>⚙</span><h2>Setup check</h2></div>
+        <p className="github-connect">Verify the LLM, GitHub App, sandbox and your repository access.</p>
+        <button type="button" disabled={diagnosing} onClick={runDiagnostics}>{diagnosing ? "CHECKING…" : "RUN DIAGNOSTICS"}</button>
+        {diagnostics && <div className="changes-panel">
+          {diagnostics.checks.map((check) => <article className="change-card" key={check.id}>
+            <strong>{check.status === "ok" ? "✓" : check.status === "warn" ? "!" : "✗"} {check.label}</strong>
+            <p>{check.message}</p>
+            {check.action && check.status !== "ok" && <p className="change-rationale">Next step: {check.action}</p>}
+          </article>)}
+        </div>}
+      </section>
+      {history.length > 0 && <section className="workspace">
+        <div className="section-title"><span>☰</span><h2>Task history</h2></div>
+        {history.map((item) => <button type="button" key={item.id} className={`history-item${item.id === taskId ? " active" : ""}`} onClick={() => { setProgress(null); setError(""); setTaskId(item.id); window.localStorage.setItem(`forgeflow:last-task-id:${githubLogin}`, item.id); }}>
+          <span><strong>{item.description.slice(0, 90)}{item.description.length > 90 ? "…" : ""}</strong><small>{item.repository.replace("https://github.com/", "")} · {new Date(item.created_at).toLocaleString()} · {item.status}{item.checks_passed === true ? " · checks passed" : item.checks_passed === false ? " · checks failed" : ""}</small></span>
+          {item.pr_url && <a href={item.pr_url} target="_blank" rel="noreferrer" onClick={(event) => event.stopPropagation()}>PR ↗</a>}
+        </button>)}
+      </section>}
       {progress && <section className="workspace progress-panel" aria-live="polite">
         <div className="section-title"><span>02</span><h2>Live progress</h2></div>
         <p className="result">Task {taskId} · <strong>{progress.status ?? "running"}</strong> · {progress.stage ?? "queued"}</p>
+        {timeline.length > 1 && <ol className="timeline">{timeline.map((item, index) => <li key={index}>{item.stage} — {item.status}</li>)}</ol>}
         {progress.completed_stages?.length ? <p>Completed: {progress.completed_stages.join(" → ")}</p> : null}
         {progress.llm_usage && <p>LLM usage: {progress.llm_usage.calls ?? 0} calls · {progress.llm_usage.input_tokens ?? 0} input tokens · estimated ${progress.llm_usage.estimated_cost_usd?.toFixed(4) ?? "0.0000"}</p>}
         {typeof progress.checks_passed === "boolean" && <p>Sandbox checks: {progress.checks_passed ? "passed" : "failed"}</p>}
@@ -198,9 +268,27 @@ export default function Home() {
             {change.operation !== "delete" && typeof change.content === "string" && <pre className="change-content"><code>{change.content}</code></pre>}
           </details>)}
         </div> : null}
+        {progress.change_review && <div className="changes-panel">
+          <h3>Review changes before the PR <span>{progress.change_review.summary}</span></h3>
+          {progress.change_review.risks.length ? <><p className="changes-note">Things to check:</p><ul className="risk-list">{progress.change_review.risks.map((risk) => <li key={risk}>{risk}</li>)}</ul></> : <p className="changes-note">No automatic risk flags. Still read the diff.</p>}
+          {progress.change_review.files.map((file) => <details className="change-card" key={file.path}>
+            <summary><code>{file.path}</code><span className={`change-operation ${file.operation}`}>{file.operation} +{file.added} −{file.removed}</span></summary>
+            {file.notes.map((note) => <p className="change-rationale" key={note}>{note}</p>)}
+            <pre className="change-content diff-content"><code>{file.diff.split("\n").map((line, index) => <span key={index} className={line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-del" : line.startsWith("@@") ? "diff-hunk" : undefined}>{line}{"\n"}</span>)}{file.truncated ? "… diff truncated; the full file is under Proposed changes" : ""}</code></pre>
+          </details>)}
+        </div>}
+        {progress.status === "awaiting_pr_approval" && <>
+          <div className="action-row"><button disabled={busy} onClick={() => taskAction("approve-pr")}>APPROVE &amp; OPEN DRAFT PR</button></div>
+          <div className="revision-box">
+            <label htmlFor="feedback">Or request changes</label>
+            <textarea id="feedback" rows={3} value={feedback} onChange={(event) => setFeedback(event.target.value)} placeholder="Describe what should be different…" />
+            <div className="action-row"><button disabled={busy || !feedback.trim()} onClick={() => taskAction("request-changes")}>REQUEST CHANGES</button></div>
+          </div>
+        </>}
         {progress.status === "awaiting_plan_approval" && <button disabled={busy} onClick={() => taskAction("approve-plan")}>APPROVE PLAN</button>}
         {progress.status === "awaiting_integrations" && <button disabled={busy} onClick={() => taskAction("resume")}>RESUME TASK</button>}
-        {progress.status === "failed" && !progress.completed_stages?.length && <button disabled={busy} onClick={() => taskAction("resume")}>RETRY FROM PLANNER</button>}
+        {progress.status === "failed" && <button disabled={busy} onClick={() => taskAction("resume")}>RESUME TASK</button>}
+        {progress.status === "queue_failed" && <button disabled={busy} onClick={() => taskAction("resume")}>RE-QUEUE TASK</button>}
         {progress.pending_integrations?.length ? <p>Waiting for: {progress.pending_integrations.join(", ")}</p> : null}
         {progress.pause_reason && <p>{progress.pause_reason}</p>}
         {progress.error && <p>{progress.error}</p>}

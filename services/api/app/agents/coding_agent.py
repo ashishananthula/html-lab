@@ -13,7 +13,7 @@ class CodingAgent(BaseAgent):
         if context is None:
             return self.pause("repository checkout and file context from the sandbox")
         result, usage = self.generate(
-            f"{UNTRUSTED_INPUT_RULES} You are the Coding Agent. Implement the task using only the supplied repository files and plan. If prior changes, debug fixes, or failed checks are provided, incorporate them into a corrected complete change set. Return complete file contents for minimal create/update/delete changes. Paths must be repository-relative. Do not claim changes were applied.",
+            f"{UNTRUSTED_INPUT_RULES} You are the Coding Agent. Implement the task using only the supplied repository files and plan. If prior changes, debug fixes, or failed checks are provided, incorporate them into a corrected complete change set. If human_feedback is present, it is the reviewing engineer's requested revision to the prior changes; apply it. Return complete file contents for minimal create/update/delete changes. Paths must be repository-relative. Do not claim changes were applied.",
             {
                 "task": state["description"],
                 "plan": state.get("plan", []),
@@ -23,6 +23,7 @@ class CodingAgent(BaseAgent):
                 "debug_changes": state.get("debug_changes", []),
                 "test_changes": state.get("test_changes", []),
                 "review_findings": state.get("findings", []),
+                "human_feedback": state.get("human_feedback", ""),
                 "failed_checks": state.get("checks", []) if state.get("debug_attempts", 0) else [],
             },
             CodingResult,

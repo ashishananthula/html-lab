@@ -69,3 +69,17 @@ Set `SANDBOX_DOCKER_HOST` to the dedicated daemon's TLS endpoint and place its `
 The starter sandbox image currently supports Python compile/pytest/Bandit checks and npm scripts for repositories with a package lock. Other ecosystems need a compatible sandbox image and corresponding runner commands. This environment has no Docker or gVisor executable, so an actual isolated run and GitHub PR creation still require the configured external daemon, credentials, and repository access.
 
 Local database credentials are for development only. Configure `DATABASE_URL` and `REDIS_URL` for other environments.
+
+## Setup diagnostics and project checks
+
+- **Setup check**: the UI's "Run diagnostics" button (`GET /diagnostics`) verifies service auth, LLM settings, GitHub App credentials and permissions (it authenticates to GitHub as the App), sandbox daemon/runtime/image, and the signed-in user's repository grants, with a next step for each failure.
+- **HTML page check**: HTML projects are checked for parseable markup, existing local assets (scripts, stylesheets, images) and syntactically valid inline JavaScript. A separate **browser smoke test** then loads each page (up to 10) in headless Chromium, clicks visible buttons, and fails on uncaught exceptions, console errors, failed local requests, blank pages, or unexpected navigation. Rebuild the sandbox image (`services/sandbox`) to get Chromium; without it the step reports SKIPPED rather than failing. Tests needing Playwright: `pip install playwright && playwright install chromium`.
+- Run the unit tests (no pytest needed): `cd services/api && python -m unittest discover -s tests` (requires the API dependencies and `node`).
+
+## Diff review before the pull request
+
+By default (checkbox in the task form, `require_pr_approval` in the API) a task pauses at `awaiting_pr_approval` after the security review instead of opening a PR. The UI shows a per-file unified diff, line counts, and heuristic risk flags (failed checks, medium+ security rating, deleted files, CI/Dockerfile/dependency/auth-related paths, very large changes). **Approve** (`POST /tasks/{id}/approve-pr`) opens the draft PR; **Request changes** (`POST /tasks/{id}/request-changes` with `{"feedback": "..."}`) sends the feedback to the Coding agent, re-runs checks and review, and pauses for approval again. Existing tasks without the flag keep the old behavior. Diffs are against the bounded repository snapshot; files outside it are shown as full new content.
+
+## Task history and resume
+
+`GET /tasks` lists the signed-in user's tasks (newest first, with status, PR link and check result; the large workflow state is not loaded). The UI's Task history panel reopens any task and replays its stage timeline from the stored event log. `POST /tasks/{id}/resume` now also works for `failed` and `queue_failed` tasks: it continues after the last completed stage rather than restarting (tasks that failed before finishing any stage restart from the planner).

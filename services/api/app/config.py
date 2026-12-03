@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     llm_model: str = ""
     llm_input_cost_per_million_tokens: float = 0.0
     llm_output_cost_per_million_tokens: float = 0.0
+    llm_fallback_model: str = ""
+    llm_fallback_input_cost_per_million_tokens: float = 0.0
+    llm_fallback_output_cost_per_million_tokens: float = 0.0
     llm_max_cost_usd: float = 1.0
     llm_max_calls_per_task: int = 20
     llm_max_input_tokens_per_task: int = 120_000

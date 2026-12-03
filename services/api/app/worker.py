@@ -18,6 +18,13 @@ celery_app.conf.update(
 )
 
 
+@celery_app.task(name="forgeflow.diagnostics")
+def collect_diagnostics() -> list[dict[str, str]]:
+    from app.diagnostics import worker_checks
+
+    return worker_checks()
+
+
 @celery_app.task(name="forgeflow.process_task")
 def process_task(task_id: str) -> None:
     try:

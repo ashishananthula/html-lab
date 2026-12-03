@@ -1,3 +1,4 @@
+import { appUrl } from "@/lib/app-url";
 import { NextRequest, NextResponse } from "next/server";
 import { clearOAuthState, issueWebSession, validOAuthState } from "@/lib/session";
 import { gatewayFetch } from "@/lib/gateway";
@@ -18,17 +19,17 @@ async function fetchPages<T>(firstUrl: string, token: string): Promise<T[]> {
   const all: T[] = [];
   let nextUrl: string | null = firstUrl;
   for (let page = 0; nextUrl && page < 50; page += 1) {
-    const url = new URL(nextUrl);
+    const url: URL = new URL(nextUrl);
     if (url.protocol !== "https:" || url.hostname !== "api.github.com") throw new Error("Unexpected GitHub pagination URL");
-    const response = await fetch(url, {
+    const response: Response = await fetch(url, {
       headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" },
       cache: "no-store",
     });
     if (!response.ok) throw new Error("GitHub repository access could not be listed");
     const payload = await response.json() as { installations?: T[]; repositories?: T[] };
     all.push(...(payload.installations ?? payload.repositories ?? []));
-    const link = response.headers.get("link") ?? "";
-    const next = link.split(",").find((part) => part.includes('rel="next"'));
+    const link: string = response.headers.get("link") ?? "";
+    const next: string | undefined = link.split(",").find((part: string) => part.includes('rel="next"'));
     nextUrl = next?.match(/<([^>]+)>/)?.[1] ?? null;
   }
   if (nextUrl) throw new Error("GitHub returned too many repository pages to sync safely");
@@ -87,7 +88,7 @@ export async function GET(request: NextRequest) {
     });
     if (!syncResponse.ok) throw new Error("ForgeFlow could not save your GitHub repository access; check API_AUTH_TOKEN");
 
-    const response = NextResponse.redirect(new URL("/", request.url));
+    const response = NextResponse.redirect(appUrl("/"));
     issueWebSession(response, { githubUserId: String(user.id), githubLogin: user.login });
     clearOAuthState(response);
     return response;

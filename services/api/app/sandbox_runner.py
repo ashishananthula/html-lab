@@ -21,6 +21,7 @@ from docker.errors import DockerException
 
 from app.config import settings
 from app.github_service import GitHubIntegrationError, GitHubService
+from app.project_checks import browser_check_command, html_check_command
 
 logger = logging.getLogger(__name__)
 
@@ -235,14 +236,9 @@ class SandboxRunner:
         commands: list[tuple[str, str]] = []
         html_files = [path for path in root.rglob("*.html") if not {".git", "node_modules", ".venv"}.intersection(path.parts)]
         if html_files:
-            html_check = (
-                "python -c \"from html.parser import HTMLParser; from pathlib import Path; "
-                "files=[p for p in Path('.').rglob('*.html') if not {'.git','node_modules','.venv'}.intersection(p.parts)]; "
-                "assert files, 'No HTML files found'; "
-                "[HTMLParser().feed(p.read_text(encoding='utf-8')) for p in files]; "
-                "print('Parsed %d HTML files' % len(files))\""
-            )
-            commands.append(("HTML structure check", html_check))
+            html_check = html_check_command()
+            commands.append(("HTML page check", html_check))
+            commands.append(("browser smoke test", browser_check_command()))
         if any(root.rglob("*.py")):
             requirements = root / "requirements-dev.txt" if (root / "requirements-dev.txt").exists() else root / "requirements.txt"
             if settings.sandbox_network_enabled and requirements.exists():

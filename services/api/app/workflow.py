@@ -12,10 +12,12 @@ from typing import Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.db import SessionLocal
+from app.diffing import build_change_review
 from app.agents import (
     AgentBudgetExceeded,
     AgentConfigurationError,
     AgentOutputError,
+    AgentProviderError,
     build_agent_handlers,
 )
 from app.github_service import GitHubIntegrationError, GitHubService
@@ -64,6 +66,10 @@ AgentState = TypedDict(
         "pause_reason": str | None,
         "require_plan_approval": bool,
         "plan_approved": bool,
+        "require_pr_approval": bool,
+        "pr_approved": bool,
+        "change_review": dict[str, Any],
+        "human_feedback": str,
         "review_rounds": int,
         "max_review_rounds": int,
         "help_reason": str | None,
@@ -136,6 +142,7 @@ class AgentManager:
                 "security_blocked",
                 "needs_help",
                 "awaiting_plan_approval",
+                "awaiting_pr_approval",
             }:
                 return None
             saved = dict(task.workflow_state or {})
@@ -157,6 +164,7 @@ class AgentManager:
                 "error": saved.get("error"),
                 "require_plan_approval": saved.get("require_plan_approval", False),
                 "plan_approved": saved.get("plan_approved", False),
+                "pr_approved": saved.get("pr_approved", False),
                 "review_rounds": saved.get("review_rounds", 0),
                 "max_review_rounds": saved.get("max_review_rounds", MAX_REVIEW_ROUNDS),
                 "base_branch": saved.get("base_branch", "main"),
@@ -231,10 +239,14 @@ class AgentManager:
                         "pause_reason": "The LLM provider rejected the configured credentials or model. Fix the worker configuration and resume this stage."
                     }
                     workflow_status = "awaiting_integrations"
+                except AgentProviderError as error:
+                    logger.warning("Agent %s could not use the LLM provider for task %s: %s", role, state["task_id"], error)
+                    updates = {"pause_reason": str(error)}
+                    workflow_status = "awaiting_integrations"
                 except AgentOutputError:
                     logger.exception("Agent %s returned an unusable response for task %s", role, state["task_id"])
                     updates = {
-                        "pause_reason": "The LLM response could not be used. Check provider availability and resume this stage."
+                        "pause_reason": "The LLM replied, but not in the expected format. Resume this stage to retry; if it keeps happening, try another model."
                     }
                     workflow_status = "awaiting_integrations"
                 requested_pending = updates.pop("pending_integrations", [])
@@ -317,6 +329,7 @@ class AgentManager:
                 "branch", "commit_sha", "file_changes", "llm_usage",
                 "repository_error", "checks", "findings", "risk_level",
                 "test_plan", "review_result", "security_result", "subtasks",
+                "change_review", "require_pr_approval", "pr_approved",
             }
             session.add(WorkflowEvent(
                 task_id=task_id,
@@ -339,6 +352,7 @@ class AgentManager:
             "security_blocked",
             "needs_help",
             "awaiting_plan_approval",
+            "awaiting_pr_approval",
         }:
             return "stop"
 
@@ -349,6 +363,10 @@ class AgentManager:
             return "planner"
         if stage == "plan_approval" and state.get("plan_approved"):
             return "test_agent"
+        if stage == "pr_approval" and state.get("pr_approved"):
+            return "draft_pull_request"
+        if stage == "human_changes":
+            return "coding_agent"
         if stage == "decomposer" and status == "awaiting_plan_approval":
             return "stop"
         if stage in state.get("completed_stages", []):
@@ -400,7 +418,21 @@ class AgentManager:
         risk_level = state.get("agent_outputs", {}).get("security_agent", {}).get("risk_level")
         if risk_level in {"critical", "high"}:
             return "security_blocked"
+        if state.get("require_pr_approval") and not state.get("pr_approved"):
+            return "pr_approval"
         return "draft_pull_request"
+
+    def _await_pr_approval(self, state: AgentState) -> dict[str, Any]:
+        context = state.get("repository_context") or {}
+        review = build_change_review(
+            state.get("file_changes", []),
+            context.get("files") if isinstance(context, dict) else None,
+            state.get("checks_passed"),
+            state.get("agent_outputs", {}).get("security_agent", {}).get("risk_level"),
+        )
+        updates = {"status": "awaiting_pr_approval", "current_stage": "pr_approval", "change_review": review}
+        self._persist(state["task_id"], "pr_approval", {**state, **updates})
+        return updates
 
     def _mark_terminal(self, status: str, stage: str) -> Callable[[AgentState], dict[str, Any]]:
         def node(state: AgentState) -> dict[str, Any]:
@@ -434,6 +466,7 @@ class AgentManager:
             graph.add_node(role, self._run_agent(role))
         graph.add_node("needs_help", self._needs_help)
         graph.add_node("security_blocked", self._security_blocked)
+        graph.add_node("pr_approval", self._await_pr_approval)
 
         stage_edges = {
             "planner": "decomposer",
@@ -448,6 +481,7 @@ class AgentManager:
                 **{role: role for role in AGENT_ROLES},
                 "needs_help": "needs_help",
                 "security_blocked": "security_blocked",
+                "pr_approval": "pr_approval",
                 "stop": END,
             },
         )
@@ -498,9 +532,10 @@ class AgentManager:
                 if state.get("agent_outputs", {}).get("security_agent", {}).get("status") == "completed"
                 else "stop"
             ),
-            {"draft_pull_request": "draft_pull_request", "security_blocked": "security_blocked", "stop": END},
+            {"draft_pull_request": "draft_pull_request", "pr_approval": "pr_approval", "security_blocked": "security_blocked", "stop": END},
         )
         graph.add_edge("draft_pull_request", END)
+        graph.add_edge("pr_approval", END)
         graph.add_edge("needs_help", END)
         graph.add_edge("security_blocked", END)
         return graph.compile()

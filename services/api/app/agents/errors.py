@@ -11,3 +11,7 @@ class AgentBudgetExceeded(AgentOutputError):
 
 class AgentConfigurationError(AgentOutputError):
     """The provider rejected the configured key, model, or request setup."""
+
+
+class AgentProviderError(AgentOutputError):
+    """The provider could not be reached or refused for now; the message is safe to show users."""

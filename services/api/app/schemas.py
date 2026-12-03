@@ -46,6 +46,7 @@ class TaskCreate(BaseModel):
     repository: str = Field(min_length=1, max_length=500)
     description: str = Field(min_length=1, max_length=10_000)
     require_plan_approval: bool = False
+    require_pr_approval: bool = True
 
     @field_validator("repository")
     @classmethod
@@ -84,3 +85,26 @@ class TaskRead(BaseModel):
     current_stage: str
     workflow_state: dict
     created_at: datetime
+
+
+class ChangeRequest(BaseModel):
+    feedback: str = Field(min_length=1, max_length=4_000)
+
+    @field_validator("feedback")
+    @classmethod
+    def trim_feedback(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Feedback is required")
+        return value
+
+
+class TaskSummary(BaseModel):
+    id: str
+    repository: str
+    description: str
+    status: str
+    current_stage: str
+    created_at: datetime
+    pr_url: str | None = None
+    checks_passed: bool | None = None

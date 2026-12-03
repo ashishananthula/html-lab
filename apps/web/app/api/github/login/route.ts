@@ -1,3 +1,4 @@
+import { appUrl } from "@/lib/app-url";
 import { NextRequest, NextResponse } from "next/server";
 import { issueOAuthState } from "@/lib/session";
 
@@ -10,7 +11,7 @@ export function GET(request: NextRequest) {
   const state = issueOAuthState(response);
   const authorizeUrl = new URL("https://github.com/login/oauth/authorize");
   authorizeUrl.searchParams.set("client_id", clientId);
-  authorizeUrl.searchParams.set("redirect_uri", new URL("/api/github/callback", request.url).toString());
+  authorizeUrl.searchParams.set("redirect_uri", appUrl("/api/github/callback").toString());
   authorizeUrl.searchParams.set("state", state);
   response.headers.set("Location", authorizeUrl.toString());
   return response;

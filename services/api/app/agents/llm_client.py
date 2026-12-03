@@ -1,6 +1,7 @@
 """Provider-neutral client and budgets for OpenAI-compatible chat APIs."""
 
 import json
+import logging
 import re
 import time
 from collections.abc import Mapping
@@ -10,8 +11,10 @@ from urllib.parse import urljoin
 import httpx
 from pydantic import BaseModel
 
-from app.agents.errors import AgentBudgetExceeded, AgentConfigurationError, AgentOutputError
+from app.agents.errors import AgentBudgetExceeded, AgentConfigurationError, AgentOutputError, AgentProviderError
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 class OpenAICompatibleClient:
@@ -42,16 +45,25 @@ class OpenAICompatibleClient:
             raise AgentBudgetExceeded("LLM call budget exhausted")
         if input_tokens + input_estimate > settings.llm_max_input_tokens_per_task:
             raise AgentBudgetExceeded("LLM input token budget exhausted")
-        input_cost = input_estimate * settings.llm_input_cost_per_million_tokens / 1_000_000
+        # (model, input price, output price). The backup is tried only when the main model is busy.
+        models = [(self.model, settings.llm_input_cost_per_million_tokens, settings.llm_output_cost_per_million_tokens)]
+        fallback = settings.llm_fallback_model.strip()
+        if fallback and fallback != self.model:
+            models.append((
+                fallback,
+                settings.llm_fallback_input_cost_per_million_tokens or settings.llm_input_cost_per_million_tokens,
+                settings.llm_fallback_output_cost_per_million_tokens or settings.llm_output_cost_per_million_tokens,
+            ))
+        # Budget against the dearer model so a switch can never exceed the cost cap.
+        input_cost = input_estimate * max(item[1] for item in models) / 1_000_000
         remaining = settings.llm_max_cost_usd - spent - input_cost
         output_limit = min(
             settings.llm_max_output_tokens_per_call,
-            int(remaining * 1_000_000 / settings.llm_output_cost_per_million_tokens),
+            int(remaining * 1_000_000 / max(item[2] for item in models)),
         )
         if output_limit < 1:
             raise AgentBudgetExceeded("LLM cost budget exhausted")
         body = {
-            "model": self.model,
             "temperature": 0.1,
             "max_tokens": output_limit,
             "messages": [
@@ -61,32 +73,51 @@ class OpenAICompatibleClient:
         }
         try:
             with httpx.Client(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
-                for attempt in range(4):
-                    response = client.post(
-                        urljoin(self.base_url, "chat/completions"),
-                        headers={"Authorization": f"Bearer {self.api_key}"},
-                        json=body,
-                    )
-                    if response.status_code != 503 or attempt == 3:
+                for index, (model, input_price, output_price) in enumerate(models):
+                    for attempt in range(4):
+                        response = client.post(
+                            urljoin(self.base_url, "chat/completions"),
+                            headers={"Authorization": f"Bearer {self.api_key}"},
+                            json={**body, "model": model},
+                        )
+                        if response.status_code != 503 or attempt == 3:
+                            break
+                        retry_after = response.headers.get("Retry-After", "")
+                        try:
+                            delay = min(30.0, max(0.25, float(retry_after)))
+                        except ValueError:
+                            delay = 2 ** (attempt + 1)
+                        time.sleep(delay)
+                    busy = response.status_code == 429 or response.status_code >= 500
+                    if not busy or index == len(models) - 1:
                         break
-                    retry_after = response.headers.get("Retry-After", "")
-                    try:
-                        delay = min(30.0, max(0.25, float(retry_after)))
-                    except ValueError:
-                        delay = 2 ** (attempt + 1)
-                    time.sleep(delay)
+                    logger.warning("LLM model %s returned HTTP %s; trying backup model", model, response.status_code)
             if response.is_error:
                 if response.status_code in {400, 401, 403, 404, 422}:
                     raise AgentConfigurationError(
                         f"LLM provider rejected the configured credentials or model (HTTP {response.status_code}); "
                         "check LLM_API_KEY, LLM_MODEL, and provider access."
                     )
-                raise AgentOutputError(f"LLM API returned HTTP {response.status_code}")
+                if response.status_code == 429:
+                    raise AgentProviderError(
+                        "The LLM provider is rate limiting requests or your quota is used up (HTTP 429). "
+                        "Wait or check your provider quota, then resume this stage."
+                    )
+                if response.status_code >= 500:
+                    raise AgentProviderError(
+                        f"The LLM provider is busy or unavailable (HTTP {response.status_code}). "
+                        "Wait a few minutes, then resume this stage."
+                    )
+                raise AgentProviderError(f"The LLM provider returned HTTP {response.status_code}. Resume this stage to retry.")
             payload = response.json()
             content = payload["choices"][0]["message"]["content"]
             response_usage = payload.get("usage") or {}
         except AgentOutputError:
             raise
+        except httpx.TimeoutException as error:
+            raise AgentProviderError("The LLM provider did not respond in time. Resume this stage to retry.") from error
+        except httpx.TransportError as error:
+            raise AgentProviderError("Could not connect to the LLM provider. Check network access and LLM_API_BASE_URL, then resume this stage.") from error
         except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as error:
             raise AgentOutputError("LLM API request failed or returned an invalid response") from error
 
@@ -108,8 +139,8 @@ class OpenAICompatibleClient:
             raise AgentBudgetExceeded("LLM response exceeded the configured task input-token cap")
         if output > settings.llm_max_output_tokens_per_call:
             raise AgentBudgetExceeded("LLM response exceeded the configured per-call output-token cap")
-        cost = actual_input * settings.llm_input_cost_per_million_tokens / 1_000_000
-        cost += output * settings.llm_output_cost_per_million_tokens / 1_000_000
+        cost = actual_input * input_price / 1_000_000
+        cost += output * output_price / 1_000_000
         if spent + cost > settings.llm_max_cost_usd:
             raise AgentBudgetExceeded("LLM response exceeded the configured task cost cap")
         return {

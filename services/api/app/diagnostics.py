@@ -114,7 +114,17 @@ def check_repositories(grants: list[tuple[str, bool]]) -> dict[str, str]:
     return _check("repositories", "Repository access", OK, f"{len(grants)} repositories connected with write access.")
 
 
-def run_diagnostics(grants: list[tuple[str, bool]]) -> dict[str, Any]:
-    checks = [check_auth(), check_llm(), check_github_app(), check_sandbox(), check_repositories(grants)]
+def worker_checks() -> list[dict[str, str]]:
+    """Checks that need secrets only the worker holds (LLM key, App key, sandbox TLS)."""
+    return [check_llm(), check_github_app(), check_sandbox()]
+
+
+def worker_unavailable() -> list[dict[str, str]]:
+    return [_check("worker", "Worker", FAIL, "The worker did not answer, so the LLM, GitHub App and sandbox could not be checked.",
+                   "Check that the worker container is running and not busy: docker compose logs worker")]
+
+
+def run_diagnostics(grants: list[tuple[str, bool]], from_worker: list[dict[str, str]]) -> dict[str, Any]:
+    checks = [check_auth(), *from_worker, check_repositories(grants)]
     overall = FAIL if any(c["status"] == FAIL for c in checks) else WARN if any(c["status"] == WARN for c in checks) else OK
     return {"status": overall, "checks": checks}

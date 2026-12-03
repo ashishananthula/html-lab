@@ -1,10 +1,11 @@
+import { appUrl } from "@/lib/app-url";
 import { NextRequest, NextResponse } from "next/server";
 
 export function GET(request: NextRequest) {
   const installationId = request.nextUrl.searchParams.get("installation_id");
   if (installationId && /^\d+$/.test(installationId)) {
     // Re-authenticate so GitHub can refresh the user's installation/repository list.
-    return NextResponse.redirect(new URL("/api/github/login?refresh=1", request.url));
+    return NextResponse.redirect(appUrl("/api/github/login?refresh=1"));
   }
 
   const slug = process.env.GITHUB_APP_SLUG?.trim();

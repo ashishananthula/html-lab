@@ -4,9 +4,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-_DB = Path(tempfile.mkdtemp()) / "t.db"
-os.environ["DATABASE_URL"] = f"sqlite:///{_DB}"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _isolate  # noqa: E402,F401  (must precede app imports)
 
 from app.db import Base, SessionLocal, engine  # noqa: E402
 from app.diffing import build_change_review  # noqa: E402
@@ -42,6 +43,7 @@ class DiffReviewTests(unittest.TestCase):
 
 class GateTests(unittest.TestCase):
     def setUp(self):
+        assert engine.dialect.name == "sqlite", "refusing to run against a real database"
         Base.metadata.create_all(bind=engine)
         self.prs = 0
 

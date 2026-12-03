@@ -16,11 +16,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.diagnostics import run_diagnostics
+from app.diagnostics import run_diagnostics, worker_unavailable
 from app.db import Base, SessionLocal, engine
 from app.models import ForgeUser, Task, UserRepositoryAccess, WorkflowEvent
 from app.schemas import ChangeRequest, GitHubUserSync, TaskCreate, TaskRead, TaskSummary, normalize_github_repository
-from app.worker import process_task
+from app.worker import collect_diagnostics, process_task
 
 logger = logging.getLogger(__name__)
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -135,7 +135,12 @@ def diagnostics(user_id: str = Depends(require_user_id), db: Session = Depends(g
     rows = db.execute(
         select(UserRepositoryAccess.repository, UserRepositoryAccess.can_write).where(UserRepositoryAccess.user_id == user_id)
     ).all()
-    return run_diagnostics([(row[0], bool(row[1])) for row in rows])
+    try:
+        from_worker = collect_diagnostics.apply_async(expires=30).get(timeout=30)
+    except Exception as error:
+        logger.warning("Worker diagnostics failed: %s", type(error).__name__)
+        from_worker = worker_unavailable()
+    return run_diagnostics([(row[0], bool(row[1])) for row in rows], from_worker)
 
 
 @app.post("/github/connections/sync", dependencies=[Depends(require_api_auth)])

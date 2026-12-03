@@ -8,10 +8,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-_DB = Path(tempfile.mkdtemp()) / "h.db"
-os.environ["DATABASE_URL"] = f"sqlite:///{_DB}"
 os.environ["API_AUTH_TOKEN"] = "secret-token"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _isolate  # noqa: E402,F401  (must precede app imports)
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -32,6 +33,7 @@ class HistoryTests(unittest.TestCase):
         self._token = settings.api_auth_token
         settings.api_auth_token = SecretStr("secret-token")
         self.addCleanup(setattr, settings, "api_auth_token", self._token)
+        assert engine.dialect.name == "sqlite", "refusing to run against a real database"
         Base.metadata.drop_all(bind=engine)
         Base.metadata.create_all(bind=engine)
         now = datetime.now(timezone.utc)

@@ -6,6 +6,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import _isolate  # noqa: E402,F401  (must precede app imports)
 
 from app import diagnostics  # noqa: E402
 from app.project_checks import browser_check_command, html_check_command  # noqa: E402
@@ -63,6 +66,12 @@ class BrowserCheckTests(unittest.TestCase):
 
 
 class RepositoryDiagnosticsTests(unittest.TestCase):
+    def test_worker_results_are_used_and_unavailable_worker_fails(self):
+        ok = [{"id": "llm", "label": "LLM", "status": "ok", "message": "", "action": ""}]
+        self.assertIn(ok[0], diagnostics.run_diagnostics([("a/b", True)], ok)["checks"])
+        down = diagnostics.run_diagnostics([("a/b", True)], diagnostics.worker_unavailable())
+        self.assertEqual(down["status"], "fail")
+
     def test_no_grants_fails(self):
         self.assertEqual(diagnostics.check_repositories([])["status"], "fail")
 

@@ -17,6 +17,7 @@ from app.agents import (
     AgentBudgetExceeded,
     AgentConfigurationError,
     AgentOutputError,
+    AgentProviderError,
     build_agent_handlers,
 )
 from app.github_service import GitHubIntegrationError, GitHubService
@@ -238,10 +239,14 @@ class AgentManager:
                         "pause_reason": "The LLM provider rejected the configured credentials or model. Fix the worker configuration and resume this stage."
                     }
                     workflow_status = "awaiting_integrations"
+                except AgentProviderError as error:
+                    logger.warning("Agent %s could not use the LLM provider for task %s: %s", role, state["task_id"], error)
+                    updates = {"pause_reason": str(error)}
+                    workflow_status = "awaiting_integrations"
                 except AgentOutputError:
                     logger.exception("Agent %s returned an unusable response for task %s", role, state["task_id"])
                     updates = {
-                        "pause_reason": "The LLM response could not be used. Check provider availability and resume this stage."
+                        "pause_reason": "The LLM replied, but not in the expected format. Resume this stage to retry; if it keeps happening, try another model."
                     }
                     workflow_status = "awaiting_integrations"
                 requested_pending = updates.pop("pending_integrations", [])

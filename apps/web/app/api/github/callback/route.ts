@@ -1,3 +1,4 @@
+import { appUrl } from "@/lib/app-url";
 import { NextRequest, NextResponse } from "next/server";
 import { clearOAuthState, issueWebSession, validOAuthState } from "@/lib/session";
 import { gatewayFetch } from "@/lib/gateway";
@@ -87,7 +88,7 @@ export async function GET(request: NextRequest) {
     });
     if (!syncResponse.ok) throw new Error("ForgeFlow could not save your GitHub repository access; check API_AUTH_TOKEN");
 
-    const response = NextResponse.redirect(new URL("/", request.url));
+    const response = NextResponse.redirect(appUrl("/"));
     issueWebSession(response, { githubUserId: String(user.id), githubLogin: user.login });
     clearOAuthState(response);
     return response;

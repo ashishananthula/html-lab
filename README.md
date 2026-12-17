@@ -1,6 +1,21 @@
 # ForgeFlow
 
-ForgeFlow is an AI engineering platform that accepts repository tasks, runs an agent workflow in an isolated environment, validates the changes, and drafts a GitHub pull request for human review.
+ForgeFlow is an AI engineering platform that automates repository tasks by running agent workflows in isolated environments. It validates changes, performs security reviews, and drafts GitHub pull requests for human approval.
+
+## Getting Started
+
+ForgeFlow coordinates an engineering workflow including planning, coding, testing, and security review. 
+
+### Prerequisites
+- Docker and Docker Compose
+- A GitHub App with Contents and Pull Requests read/write permissions
+- An LLM API key (e.g., OpenAI, Anthropic)
+
+### Local Installation
+1. Copy the environment template: `cp .env.example .env`
+2. Configure your `.env` file with `LLM_API_KEY`, `LLM_MODEL`, and GitHub App credentials.
+3. Build and start the services: `docker compose up --build`
+4. Access the UI at `http://localhost:3000`.
 
 ## Architecture
 
